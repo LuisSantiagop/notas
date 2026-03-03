@@ -1,0 +1,5 @@
+=SI(O2="","",SI(CONTAR.SI($O$2:O2,O2)=1,O2,""))
+
+=SI(E2="","",SI(CONTAR.SI($E$2:E2,E2)=1,E2,""))
+
+=SI(K2="","",SI(CONTAR.SI($K$2:K2,K2)=1,K2,""))

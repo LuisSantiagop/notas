@@ -1,0 +1,492 @@
+def mostrar_imagen_desde_excel(self, fila_index, ruta_excel):
+    """Muestra la imagen de la fila específica del Excel"""
+    try:
+        with zipfile.ZipFile(ruta_excel, 'r') as archivo_zip:
+            # Obtener todas las imágenes de xl/media/
+            archivos_media = [f for f in archivo_zip.namelist() if f.startswith("xl/media/")]
+            archivos_media.sort()  # Ordenar para asegurar secuencia correcta
+            
+            if not archivos_media:
+                print("⚠️ No hay imágenes en el archivo")
+                return
+            
+            # Verificar que la fila existe en el rango de imágenes
+            if fila_index < len(archivos_media):
+                # Obtener la imagen correspondiente a esta fila
+                nombre_imagen = archivos_media[fila_index]
+                datos_imagen = archivo_zip.read(nombre_imagen)
+                
+                # Abrir la imagen con PIL
+                imagen = Image.open(io.BytesIO(datos_imagen))
+                
+                # Crear ventana para mostrar la imagen
+                ventana_img = tk.Toplevel(self.root_mouse)
+                ventana_img.title(f"Imagen - Fila {fila_index + 1}")
+                ventana_img.attributes("-topmost", True)
+                
+                # Redimensionar si es muy grande (opcional)
+                imagen.thumbnail((800, 600), Image.Resampling.LANCZOS)
+                
+                # Convertir para tkinter
+                img_tk = ImageTk.PhotoImage(imagen)
+                
+                # Mostrar la imagen
+                label = tk.Label(ventana_img, image=img_tk)
+                label.image = img_tk  # Mantener referencia
+                label.pack(padx=10, pady=10)
+                
+                # Botón para cerrar
+                btn_cerrar = tk.Button(ventana_img, text="Cerrar", 
+                                      command=ventana_img.destroy,
+                                      font=("Segoe UI", 10))
+                btn_cerrar.pack(pady=5)
+                
+                print(f"✅ Imagen mostrada: {nombre_imagen} para fila {fila_index + 1}")
+            else:
+                print(f"⚠️ No hay imagen para la fila {fila_index + 1}")
+                
+    except Exception as e:
+        print(f"❌ Error mostrando imagen: {e}")
+        import traceback
+        traceback.print_exc()
+
+
+________________________________________________________________________________________________________---
+
+def procesar_coincidencia(self, index):
+    try:
+        if index < 0 or index >= len(self.df):
+            print(f"❌ Índice inválido: {index}")
+            return None
+            
+        print(f"📊 Procesando fila {index+1} del DataFrame")
+        print(f"📋 DataFrame tiene {len(self.df)} filas")
+        
+        # ===== 1. PROCESAR STD PACK (YA EXISTE) =====
+        std_pack = None
+        try:
+            std_pack_raw = self.df.iloc[index]['STD Pack']
+            if pd.isna(std_pack_raw):
+                std_pack = None
+                print(f"⚠️ STD Pack está vacío en fila {index+1}")
+            else:
+                try:
+                    std_pack = int(std_pack_raw)
+                    print(f"📦 STD Pack encontrado: {std_pack}")
+                except Exception as e:
+                    std_pack = std_pack_raw
+                    print(f"📦 STD Pack (no numérico): {std_pack}")
+        except Exception as e:
+            print(f"⚠️ Error obteniendo STD Pack: {e}")
+            std_pack = None
+
+        try:
+            if std_pack is not None:
+                meta_path = recurso_absoluto("meta_value.txt")
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    f.write(str(std_pack))
+                print(f"💾 STD Pack guardado: {std_pack}")
+            else:
+                if os.path.exists("meta_value.txt"):
+                    os.remove("meta_value.txt")
+                    print("📦 STD Pack removido (no disponible)")
+        except Exception as e:
+            print(f"⚠️ Error guardando meta value: {e}")
+
+        # ===== 2. NUEVO: MOSTRAR IMAGEN =====
+        try:
+            # Obtener la ruta del archivo Excel actual
+            ruta_excel = recurso_absoluto('Etiqueta AUDI interna.xls')
+            
+            # Verificar si existe (si no, buscar otras extensiones)
+            if not os.path.exists(ruta_excel):
+                # Buscar otras posibles extensiones
+                for ext in ['.xlsx', '.xlsm', '.xlsb']:
+                    ruta_temp = recurso_absoluto(f'Etiqueta AUDI interna{ext}')
+                    if os.path.exists(ruta_temp):
+                        ruta_excel = ruta_temp
+                        break
+            
+            if os.path.exists(ruta_excel):
+                # Mostrar imagen (index es la posición 0-based, pero las imágenes 
+                # en el ZIP están en orden 0-based también)
+                self.mostrar_imagen_desde_excel(index, ruta_excel)
+            else:
+                print(f"⚠️ No se encontró el archivo Excel para buscar imagen")
+                
+        except Exception as e:
+            print(f"⚠️ Error al intentar mostrar imagen: {e}")
+
+        return index + 1
+        
+    except Exception as e:
+        print(f"❌ Error procesando coincidencia: {e}")
+        return None
+
+
+______-------------------------------------------------------------------------------------------------
+
+
+
+def crear_ventana_mouse(self, parent):
+    self.root_mouse = tk.Toplevel(parent)
+    self.root_mouse.title("MOUSE SCAN APP")
+    self.root_mouse.geometry("780x785+0+420")  # ⬆️ MÁS ALTA para la imagen
+    self.root_mouse.overrideredirect(True)
+    self.root_mouse.attributes("-topmost", True)
+    self.root_mouse.protocol("WM_DELETE_WINDOW", self.intentar_cerrar_mouse)
+    self.root_mouse.resizable(False, False)
+    self.root_mouse.configure(bg="SystemButtonFace")
+    
+    self.texto_original = "¡ESCANEA EL NÚMERO DE PARTE A TRABAJAR!\nEl borde parpadeante te indica dónde"
+    self.texto_parte_cargada = "✅ Número de Parte Cargado"
+
+    # === FRAME SUPERIOR (TEXTO E ICONO) ===
+    frame_instruccion = tk.Frame(self.root_mouse, bg="SystemButtonFace")
+    frame_instruccion.pack(pady=20)
+
+    self.etiqueta_principal = ttk.Label(
+        frame_instruccion,
+        text=self.texto_original,
+        font=("Segoe UI", 22, "bold"),
+        foreground="#d32f2f",
+        background="SystemButtonFace",
+        justify="center"
+    )
+    self.etiqueta_principal.pack(side="top", pady=(0, 10))
+
+    self.label_icono = ttk.Label(
+        frame_instruccion,
+        text="👇",
+        font=("Segoe UI", 40),
+        background="SystemButtonFace"
+    )
+    self.label_icono.pack(side="top")
+
+    # === ENTRADA DE TEXTO ===
+    self.entrada_mouse = tk.Entry(
+        self.root_mouse, 
+        font=("Consolas", 30),
+        relief="flat",
+        highlightbackground='SystemButtonFace',
+        highlightcolor='SystemButtonFace',
+        highlightthickness=1,
+        bg='white',
+        fg='black'
+    )
+    self.entrada_mouse.pack(ipady=5, padx=20, fill="x", pady=(20, 0))
+    self.entrada_mouse.focus()
+    self.entrada_mouse.focus_force()
+    self.entrada_mouse.bind("<Return>", self.procesar_codigo)
+
+    self.resultado_mouse = ttk.Label(self.root_mouse, text="", font=("Segoe UI", 30), foreground="blue")
+    self.resultado_mouse.pack(pady=10)
+
+    # === FRAME PARA LA IMAGEN (NUEVO) ===
+    self.frame_imagen = tk.Frame(self.root_mouse, bg='white', relief='ridge', bd=2)
+    self.frame_imagen.pack(fill='both', expand=True, padx=20, pady=10)
+    
+    self.label_imagen = tk.Label(self.frame_imagen, bg='white', text="")
+    self.label_imagen.pack(expand=True, fill='both')
+    
+    # Variable para guardar la imagen actual (evita que se borre)
+    self.imagen_actual = None
+
+    threading.Thread(target=self.observar_estado_bloqueo, daemon=True).start()
+--------------------------------------------------------------------------------------------
+
+def establecer_parte_cargada(self, imagen_pil=None):
+    """Establece el texto de parte cargada y muestra la imagen si existe"""
+    try:
+        # Cambiar texto
+        if hasattr(self, 'etiqueta_principal'):
+            self.etiqueta_principal.config(text=self.texto_parte_cargada)
+        
+        # Ocultar icono
+        if hasattr(self, 'label_icono'):
+            self.label_icono.config(text="")
+        
+        # Deshabilitar entrada
+        if hasattr(self, 'entrada_mouse'):
+            self.entrada_mouse.config(state="disabled")
+        
+        # Detener parpadeo
+        self.detener_parpadeo_mouse()
+        
+        # MOSTRAR IMAGEN si existe
+        if imagen_pil and hasattr(self, 'frame_imagen') and hasattr(self, 'label_imagen'):
+            # Redimensionar para que quepa en el espacio
+            imagen_pil.thumbnail((750, 450), Image.Resampling.LANCZOS)
+            
+            # Convertir para tkinter
+            self.imagen_actual = ImageTk.PhotoImage(imagen_pil)
+            
+            # Mostrar en el label
+            self.label_imagen.config(image=self.imagen_actual, text="")
+        
+        # ✅ MARCAR QUE YA SE CARGÓ UNA ETIQUETA
+        self.etiqueta_cargada = True
+        
+        print("✅ Etiqueta cargada - Imagen mostrada")
+    except Exception as e:
+        print(f"❌ Error estableciendo parte cargada: {e}")
+-----------------------------------------------------------------------------------------------------------
+
+def resetear_etiqueta_principal(self):
+    """Vuelve a mostrar el texto original y oculta la imagen"""
+    try:
+        # Restaurar texto
+        if hasattr(self, 'etiqueta_principal'):
+            self.etiqueta_principal.config(text=self.texto_original)
+        
+        # Restaurar icono
+        if hasattr(self, 'label_icono'):
+            self.label_icono.config(text="👇", foreground="black")
+        
+        # Habilitar entrada
+        if hasattr(self, 'entrada_mouse'):
+            self.entrada_mouse.config(state="normal")
+            self.entrada_mouse.delete(0, tk.END)
+        
+        # LIMPIAR IMAGEN
+        if hasattr(self, 'label_imagen'):
+            self.label_imagen.config(image="", text="")
+        
+        if hasattr(self, 'frame_imagen'):
+            self.frame_imagen.update()
+        
+        # Reiniciar parpadeo
+        self.iniciar_parpadeo_mouse()
+        
+        # Marcar que no hay etiqueta cargada
+        self.etiqueta_cargada = False
+        self.imagen_actual = None
+        
+        print("✅ Texto e icono resetados - Imagen ocultada")
+    except Exception as e:
+        print(f"❌ Error reseteando etiqueta principal: {e}")
+
+-------------------------------------------------------------------------------------------------
+
+def mostrar_imagen_desde_excel(self, fila_index, ruta_excel):
+    """Muestra la imagen de la fila específica del Excel"""
+    try:
+        with zipfile.ZipFile(ruta_excel, 'r') as archivo_zip:
+            archivos_media = [f for f in archivo_zip.namelist() if f.startswith("xl/media/")]
+            archivos_media.sort()
+            
+            if not archivos_media:
+                print("⚠️ No hay imágenes en el archivo")
+                return
+            
+            if fila_index < len(archivos_media):
+                nombre_imagen = archivos_media[fila_index]
+                datos_imagen = archivo_zip.read(nombre_imagen)
+                imagen = Image.open(io.BytesIO(datos_imagen))
+                
+                # === AQUÍ EL CAMBIO: USAR LA VENTANA MOUSE ===
+                self.establecer_parte_cargada(imagen)
+                
+                print(f"✅ Imagen cargada en ventana Mouse: {nombre_imagen} para fila {fila_index + 1}")
+            else:
+                print(f"⚠️ No hay imagen para la fila {fila_index + 1}")
+                
+    except Exception as e:
+        print(f"❌ Error mostrando imagen: {e}")
+        import traceback
+        traceback.print_exc()
+
+---------------------------------------------------------------------------------------------------------------------
+def establecer_parte_cargada(self, imagen_pil=None):
+    """Establece el texto de parte cargada y muestra la imagen en grande"""
+    try:
+        # Cambiar texto
+        if hasattr(self, 'etiqueta_principal'):
+            self.etiqueta_principal.config(text=self.texto_parte_cargada)
+        
+        # Ocultar icono y entrada
+        if hasattr(self, 'label_icono'):
+            self.label_icono.config(text="")
+        
+        if hasattr(self, 'entrada_mouse'):
+            self.entrada_mouse.pack_forget()  # ← OCULTAR COMPLETAMENTE
+        
+        if hasattr(self, 'resultado_mouse'):
+            self.resultado_mouse.pack_forget()  # ← OCULTAR
+        
+        # Detener parpadeo
+        self.detener_parpadeo_mouse()
+        
+        # MOSTRAR IMAGEN EN GRANDE
+        if imagen_pil and hasattr(self, 'frame_imagen') and hasattr(self, 'label_imagen'):
+            # Redimensionar para que ocupe casi toda la ventana
+            # La ventana es 780x785, dejamos espacio para el texto arriba
+            imagen_pil.thumbnail((760, 650), Image.Resampling.LANCZOS)
+            
+            # Convertir para tkinter
+            self.imagen_actual = ImageTk.PhotoImage(imagen_pil)
+            
+            # Mostrar en el label
+            self.label_imagen.config(image=self.imagen_actual, text="")
+            
+            # Asegurar que el frame de imagen se expanda
+            self.frame_imagen.pack(fill='both', expand=True, padx=20, pady=10)
+        
+        # ✅ MARCAR QUE YA SE CARGÓ UNA ETIQUETA
+        self.etiqueta_cargada = True
+        
+        print("✅ Etiqueta cargada - Imagen en grande")
+    except Exception as e:
+        print(f"❌ Error estableciendo parte cargada: {e}")
+-----------------------------------------------------------------------------------------------------------------
+
+def resetear_etiqueta_principal(self):
+    """Vuelve a mostrar el texto original y oculta la imagen"""
+    try:
+        # Restaurar texto
+        if hasattr(self, 'etiqueta_principal'):
+            self.etiqueta_principal.config(text=self.texto_original)
+        
+        # Restaurar icono
+        if hasattr(self, 'label_icono'):
+            self.label_icono.config(text="👇", foreground="black")
+        
+        # VOLVER A MOSTRAR entrada y resultado
+        if hasattr(self, 'entrada_mouse'):
+            self.entrada_mouse.pack(ipady=5, padx=20, fill="x", pady=(20, 0))
+            self.entrada_mouse.config(state="normal")
+            self.entrada_mouse.delete(0, tk.END)
+        
+        if hasattr(self, 'resultado_mouse'):
+            self.resultado_mouse.pack(pady=10)
+        
+        # LIMPIAR IMAGEN
+        if hasattr(self, 'label_imagen'):
+            self.label_imagen.config(image="", text="")
+        
+        # Reiniciar parpadeo
+        self.iniciar_parpadeo_mouse()
+        
+        # Marcar que no hay etiqueta cargada
+        self.etiqueta_cargada = False
+        self.imagen_actual = None
+        
+        print("✅ Modo espera restaurado - Imagen ocultada")
+    except Exception as e:
+        print(f"❌ Error reseteando etiqueta principal: {e}")
+---------------------------------------------------------------------------------------------------------------
+
+
+def crear_ventana_mouse(self, parent):
+    self.root_mouse = tk.Toplevel(parent)
+    self.root_mouse.title("MOUSE SCAN APP")
+    self.root_mouse.geometry("780x785+0+420")
+    self.root_mouse.overrideredirect(True)
+    self.root_mouse.attributes("-topmost", True)
+    self.root_mouse.protocol("WM_DELETE_WINDOW", self.intentar_cerrar_mouse)
+    self.root_mouse.resizable(False, False)
+    self.root_mouse.configure(bg="SystemButtonFace")
+    
+    self.texto_original = "¡ESCANEA EL NÚMERO DE PARTE A TRABAJAR!\nEl borde parpadeante te indica dónde"
+    self.texto_parte_cargada = "✅ Número de Parte Cargado"
+
+    # === FRAME SUPERIOR (TEXTO) - MÍNIMO ESPACIO ===
+    frame_instruccion = tk.Frame(self.root_mouse, bg="SystemButtonFace")
+    frame_instruccion.pack(pady=(5, 0))  # Solo 5px arriba, 0 abajo
+
+    self.etiqueta_principal = ttk.Label(
+        frame_instruccion,
+        text=self.texto_original,
+        font=("Segoe UI", 22, "bold"),
+        foreground="#d32f2f",
+        background="SystemButtonFace",
+        justify="center"
+    )
+    self.etiqueta_principal.pack(pady=(0, 0))  # Sin padding
+
+    self.label_icono = ttk.Label(
+        frame_instruccion,
+        text="👇",
+        font=("Segoe UI", 40),
+        background="SystemButtonFace"
+    )
+    self.label_icono.pack(pady=(0, 0))  # Sin padding
+
+    # === ENTRADA DE TEXTO ===
+    self.entrada_mouse = tk.Entry(
+        self.root_mouse, 
+        font=("Consolas", 30),
+        relief="flat",
+        highlightbackground='SystemButtonFace',
+        highlightcolor='SystemButtonFace',
+        highlightthickness=1,
+        bg='white',
+        fg='black'
+    )
+    self.entrada_mouse.pack(ipady=5, padx=20, fill="x", pady=(5, 0))
+    self.entrada_mouse.focus()
+    self.entrada_mouse.focus_force()
+    self.entrada_mouse.bind("<Return>", self.procesar_codigo)
+
+    self.resultado_mouse = ttk.Label(
+        self.root_mouse, 
+        text="", 
+        font=("Segoe UI", 30), 
+        foreground="blue"
+    )
+    self.resultado_mouse.pack(pady=(2, 0))  # Mínimo espacio
+
+    # === FRAME PARA LA IMAGEN - OCUPARÁ CASI TODA LA VENTANA ===
+    self.frame_imagen = tk.Frame(self.root_mouse, bg='white', relief='ridge', bd=2)
+    self.frame_imagen.pack(fill='both', expand=True, padx=20, pady=(5, 10))
+    
+    # Label dentro del frame para mostrar la imagen
+    self.label_imagen = tk.Label(self.frame_imagen, bg='white', text="")
+    self.label_imagen.pack(expand=True, fill='both')
+    
+    # Variable para guardar la imagen actual (evita que se borre)
+    self.imagen_actual = None
+
+    # Iniciar hilo de observación
+    threading.Thread(target=self.observar_estado_bloqueo, daemon=True).start()
+    
+    print("✅ Ventana Mouse creada - Lista para escanear")
+
+----------------------------------------------------------------------------------------
+def establecer_parte_cargada(self, imagen_pil=None):
+    try:
+        # Cambiar texto
+        if hasattr(self, 'etiqueta_principal'):
+            self.etiqueta_principal.config(text=self.texto_parte_cargada)
+        
+        # Ocultar icono y entrada
+        if hasattr(self, 'label_icono'):
+            self.label_icono.pack_forget()  # ← OCULTAR COMPLETAMENTE
+        
+        if hasattr(self, 'entrada_mouse'):
+            self.entrada_mouse.pack_forget()
+        
+        if hasattr(self, 'resultado_mouse'):
+            self.resultado_mouse.pack_forget()
+        
+        # Detener parpadeo
+        self.detener_parpadeo_mouse()
+        
+        # MOSTRAR IMAGEN
+        if imagen_pil and hasattr(self, 'frame_imagen'):
+            # Redimensionar para que ocupe casi toda la ventana
+            # La ventana es 780x785, el texto arriba ocupa ~100px
+            imagen_pil.thumbnail((760, 650), Image.Resampling.LANCZOS)
+            
+            self.imagen_actual = ImageTk.PhotoImage(imagen_pil)
+            self.label_imagen.config(image=self.imagen_actual, text="")
+            
+            # Asegurar que el frame de imagen se expanda
+            self.frame_imagen.pack(fill='both', expand=True, padx=20, pady=(5, 10))
+        
+        self.etiqueta_cargada = True
+        print("✅ Etiqueta cargada - Imagen justo debajo del texto")
+    except Exception as e:
+        print(f"❌ Error: {e}")
+
+

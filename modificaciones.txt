@@ -1,0 +1,1482 @@
+ELIMICACION DE FUNCIONAMIENTOS QUE NO UTILIZAMOS ( CODIGO ZOMBIE) 
+
+
+
+            self.db_old_path = recurso_absoluto("auditek_sistema_old.db")  # <-- NUEVO
+            self._verificar_y_migrar_base_datos_completa()  # <-- NUEVO MÉTODO
+
+
+  def _verificar_y_migrar_base_datos_completa(self):
+        """Verifica si hay base de datos vieja y migra todo si es necesario"""
+        try:
+            print("🔍 VERIFICANDO MIGRACIÓN COMPLETA DE BASE DE DATOS...")
+            
+            # Verificar si ya existe la nueva base de datos
+            if os.path.exists(self.db_path):
+                print(f"✅ Base de datos nueva ya existe: {self.db_path}")
+                # Solo actualizar estructura si ya existe
+                self.actualizar_estructura_tablas()
+                return
+            
+            # Verificar si existe la base de datos vieja
+            if os.path.exists(self.db_old_path):
+                print(f"📁 ENCONTRADA BASE DE DATOS VIEJA: {self.db_old_path}")
+                
+                respuesta = self._preguntar_migracion()
+                
+                if respuesta == "migrar":
+                    self._migrar_base_datos_completa()
+                elif respuesta == "usar_nueva":
+                    print("🆕 Usando nueva base de datos vacía")
+                    self.crear_esquema_completo()
+                else:  # usar_vieja
+                    print("🔄 Usando base de datos vieja como principal")
+                    shutil.copy2(self.db_old_path, self.db_path)
+                    self.actualizar_estructura_tablas()
+            else:
+                print("🆕 No se encontró base de datos vieja, creando nueva")
+                self.crear_esquema_completo()
+                
+        except Exception as e:
+            print(f"❌ Error en verificación de migración: {e}")
+            # Crear esquema como fallback
+            self.crear_esquema_completo()
+    
+    def _preguntar_migracion(self):
+        """Pregunta al usuario qué hacer con la base de datos vieja"""
+        try:
+            # Crear ventana de diálogo simple
+            root_temp = tk.Tk()
+            root_temp.withdraw()
+            
+            respuesta = messagebox.askyesnocancel(
+                "📦 MIGRACIÓN DE BASE DE DATOS",
+                "Se encontró una base de datos anterior.\n\n"
+                "¿Qué deseas hacer?\n\n"
+                "• Sí: MIGRAR datos a nueva estructura\n"
+                "• No: USAR NUEVA base de datos vacía\n"
+                "• Cancelar: USAR VIEJA base de datos (sin cambios)"
+            )
+            
+            root_temp.destroy()
+            
+            if respuesta is True:
+                return "migrar"
+            elif respuesta is False:
+                return "usar_nueva"
+            else:
+                return "usar_vieja"
+                
+        except Exception as e:
+            print(f"⚠️ Error mostrando diálogo: {e}")
+            return "migrar"  # Por defecto migrar
+    
+    def _migrar_base_datos_completa(self):
+        """Migra TODOS los datos de la base de datos vieja a la nueva - VERSIÓN CORREGIDA"""
+        try:
+            print("🔄 INICIANDO MIGRACIÓN COMPLETA DE BASE DE DATOS...")
+            
+            # 1. Crear nueva base de datos con esquema completo
+            self.crear_esquema_completo()
+            
+            # 2. Conectar a ambas bases de datos
+            conn_old = sqlite3.connect(self.db_old_path)
+            conn_new = sqlite3.connect(self.db_path)
+            
+            cursor_old = conn_old.cursor()
+            cursor_new = conn_new.cursor()
+            
+            print("📊 Analizando estructura de base de datos vieja...")
+            
+            # 3. INFERIR STD_PACK DE LOS DATOS HISTÓRICOS (ya que no hay tabla productos)
+            print("\n🔍 INFIRIENDO STD_PACK DE DATOS HISTÓRICOS...")
+            
+            cursor_old.execute('''
+                SELECT 
+                    parte_fija,
+                    COUNT(*) as total_escaneados,
+                    COUNT(DISTINCT DATE(fecha_hora)) as dias_trabajados
+                FROM escaneos 
+                WHERE parte_fija IS NOT NULL 
+                GROUP BY parte_fija
+                ORDER BY total_escaneados DESC
+            ''')
+            
+            stats_partes = cursor_old.fetchall()
+            
+            std_pack_inferido = {}
+            
+            for parte_fija, total_escaneados, dias in stats_partes:
+                if dias > 0:
+                    # Calcular promedio por día
+                    promedio_diario = total_escaneados / dias
+                    
+                    # Buscar std_pack común más cercano
+                    std_packs_comunes = [36, 48, 60, 72, 84, 96, 120, 144]
+                    
+                    std_pack_estimado = 72  # Valor por defecto
+                    for sp in std_packs_comunes:
+                        if abs(promedio_diario - sp) < abs(promedio_diario - std_pack_estimado):
+                            std_pack_estimado = sp
+                    
+                    std_pack_inferido[parte_fija] = std_pack_estimado
+                    
+                    print(f"   📊 Parte: {parte_fija:<15} Total: {total_escaneados:<6} Días: {dias:<3} Promedio/día: {promedio_diario:5.1f} → STD_PACK: {std_pack_estimado}")
+            
+            print(f"\n✅ STD_PACK inferido para {len(std_pack_inferido)} partes")
+            
+            # 4. MIGRAR TABLA escaneos PRIMERO (para reconstruir cajas correctamente)
+            print("\n📝 MIGRANDO TABLA: escaneos (PRIMERO)")
+            cursor_old.execute('''
+                SELECT codigo, parte_fija, fecha_hora, usuario
+                FROM escaneos 
+                WHERE parte_fija IS NOT NULL 
+                ORDER BY parte_fija, fecha_hora
+            ''')
+            registros_escaneos = cursor_old.fetchall()
+            
+            print(f"📊 Escaneos a procesar: {len(registros_escaneos)}")
+            
+            # Diccionario para reconstruir cajas
+            # Estructura: {parte_fija: {'std_pack': X, 'contador_actual': 0, 'caja_actual_id': None, 'escaneos_en_caja': [], 'total_cajas_creadas': 0}}
+            reconstruccion_cajas = {}
+            
+            # Diccionario para llevar control de códigos identificadores usados
+            codigos_identificadores_usados = set()
+            
+            # 5. PRIMERA PASADA: Reconstruir cajas basándonos en std_pack
+            print("\n🧩 RECONSTRUYENDO CAJAS BASADAS EN STD_PACK...")
+            
+            cajas_creadas = 0
+            escaneos_procesados = 0
+            
+            for codigo, parte_fija, fecha_hora, usuario in registros_escaneos:
+                escaneos_procesados += 1
+                
+                if escaneos_procesados % 500 == 0:
+                    print(f"   📊 Procesados: {escaneos_procesados}/{len(registros_escaneos)} escaneos")
+                
+                if not parte_fija:
+                    continue
+                
+                # Inicializar reconstrucción para esta parte si es necesario
+                if parte_fija not in reconstruccion_cajas:
+                    # Obtener std_pack para esta parte
+                    std_pack = std_pack_inferido.get(parte_fija, 72)  # 72 por defecto
+                    
+                    reconstruccion_cajas[parte_fija] = {
+                        'std_pack': std_pack,
+                        'contador_actual': 0,
+                        'caja_actual_id': None,
+                        'escaneos_en_caja': [],
+                        'total_cajas_creadas': 0,
+                        'fecha_primera_caja': fecha_hora  # Guardar fecha del primer escaneo
+                    }
+                    print(f"🔍 Parte: {parte_fija} - STD_PACK: {std_pack}")
+                
+                # Obtener datos de reconstrucción
+                datos_parte = reconstruccion_cajas[parte_fija]
+                
+                # Si necesitamos crear una nueva caja
+                if datos_parte['contador_actual'] == 0 or datos_parte['contador_actual'] >= datos_parte['std_pack']:
+                    # Si hay una caja anterior, guardarla primero
+                    if datos_parte['caja_actual_id'] and datos_parte['escaneos_en_caja']:
+                        # Actualizar contador de la caja anterior
+                        cursor_new.execute('''
+                            UPDATE contador_cajas 
+                            SET total_escaneados = ?
+                            WHERE id = ?
+                        ''', (len(datos_parte['escaneos_en_caja']), datos_parte['caja_actual_id']))
+                        
+                        # Usar fecha del último escaneo para actualizar fecha_completado
+                        ultimo_escaneo = datos_parte['escaneos_en_caja'][-1][1]  # fecha_hora
+                        cursor_new.execute('''
+                            UPDATE contador_cajas 
+                            SET fecha_completado = ?
+                            WHERE id = ?
+                        ''', (ultimo_escaneo, datos_parte['caja_actual_id']))
+                    
+                    # Crear nueva caja
+                    datos_parte['total_cajas_creadas'] += 1
+                    cajas_creadas += 1
+                    numero_caja = datos_parte['total_cajas_creadas']
+                    
+                    # 🔴 CORRECCIÓN: Generar código identificador ÚNICO
+                    # Usar fecha del PRIMER escaneo de esta caja (fecha_hora actual)
+                    try:
+                        fecha_dt = datetime.strptime(fecha_hora.split()[0], '%Y-%m-%d')
+                        fecha_str = fecha_dt.strftime('%y%m%d')
+                    except:
+                        fecha_str = datetime.now().strftime('%y%m%d')
+                    
+                    # Generar código base
+                    codigo_base = f"PAR{str(numero_caja).zfill(4)}_{fecha_str}"
+                    codigo_identificador = codigo_base
+                    
+                    # Verificar si el código ya existe y generar uno único
+                    intentos = 0
+                    while codigo_identificador in codigos_identificadores_usados:
+                        intentos += 1
+                        codigo_identificador = f"{codigo_base}_{intentos}"
+                    
+                    # Agregar a códigos usados
+                    codigos_identificadores_usados.add(codigo_identificador)
+                    
+                    # Insertar nueva caja con fecha del PRIMER escaneo
+                    cursor_new.execute('''
+                        INSERT INTO contador_cajas 
+                        (numero_caja, codigo_identificador, parte_fija, total_escaneados, 
+                        fecha_completado, usuario, sesion_id, activa)
+                        VALUES (?, ?, ?, 0, ?, 'sistema_migracion', NULL, 1)
+                    ''', (numero_caja, codigo_identificador, parte_fija, fecha_hora))
+                    
+                    nueva_caja_id = cursor_new.lastrowid
+                    
+                    # Actualizar reconstrucción
+                    datos_parte['caja_actual_id'] = nueva_caja_id
+                    datos_parte['contador_actual'] = 0
+                    datos_parte['escaneos_en_caja'] = []
+                    
+                    if cajas_creadas % 10 == 0:
+                        print(f"   📦 Creada caja #{cajas_creadas} (ID: {nueva_caja_id}) para parte: {parte_fija}")
+                
+                # Agregar escaneo a la caja actual
+                datos_parte['contador_actual'] += 1
+                datos_parte['escaneos_en_caja'].append((codigo, fecha_hora, usuario))
+                
+                # Insertar escaneo con la sesion_id correcta
+                cursor_new.execute('''
+                    INSERT INTO escaneos 
+                    (codigo, parte_fija, sesion_id, fecha_hora, usuario, valido, duplicado, scrap)
+                    VALUES (?, ?, ?, ?, ?, 1, 0, 0)
+                ''', (codigo, parte_fija, datos_parte['caja_actual_id'], fecha_hora, usuario))
+            
+            # 6. GUARDAR LA ÚLTIMA CAJA DE CADA PARTE
+            print("\n💾 GUARDANDO ÚLTIMAS CAJAS...")
+            for parte_fija, datos in reconstruccion_cajas.items():
+                if datos['caja_actual_id'] and datos['escaneos_en_caja']:
+                    # Actualizar contador de la última caja
+                    cursor_new.execute('''
+                        UPDATE contador_cajas 
+                        SET total_escaneados = ?
+                        WHERE id = ?
+                    ''', (len(datos['escaneos_en_caja']), datos['caja_actual_id']))
+                    
+                    # Usar fecha del último escaneo
+                    ultimo_escaneo = datos['escaneos_en_caja'][-1][1]
+                    cursor_new.execute('''
+                        UPDATE contador_cajas 
+                        SET fecha_completado = ?
+                        WHERE id = ?
+                    ''', (ultimo_escaneo, datos['caja_actual_id']))
+                    
+                    print(f"   ✅ Parte {parte_fija}: {datos['total_cajas_creadas']} cajas, última con {len(datos['escaneos_en_caja'])} escaneos")
+            
+            print(f"\n✅ Escaneos migrados: {len(registros_escaneos)} registros")
+            print(f"✅ Cajas creadas: {cajas_creadas} cajas")
+            
+            # 7. MIGRAR OTRAS TABLAS SI EXISTEN
+            print("\n📊 MIGRANDO OTRAS TABLAS...")
+            
+            # Migrar tabla productos si existe (aunque esté vacía)
+            cursor_old.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='productos'")
+            if cursor_old.fetchone():
+                try:
+                    cursor_old.execute("SELECT * FROM productos")
+                    productos = cursor_old.fetchall()
+                    
+                    for producto in productos:
+                        cursor_new.execute('''
+                            INSERT OR IGNORE INTO productos 
+                            (codigo_cliente, descripcion, std_pack, fecha_creacion, activo)
+                            VALUES (?, ?, ?, datetime('now'), 1)
+                        ''', producto)
+                    
+                    print(f"✅ Productos migrados: {len(productos)} registros")
+                except Exception as e:
+                    print(f"⚠️ Error migrando productos: {e}")
+            
+            # Migrar otras tablas
+            tablas_adicionales = ['sesiones_completadas', 'scrap_registros', 'caja_virtual']
+            
+            for tabla in tablas_adicionales:
+                cursor_old.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{tabla}'")
+                if cursor_old.fetchone():
+                    try:
+                        cursor_old.execute(f"SELECT * FROM {tabla}")
+                        datos = cursor_old.fetchall()
+                        
+                        for fila in datos:
+                            cursor_new.execute(f"INSERT OR IGNORE INTO {tabla} VALUES ({', '.join(['?'] * len(fila))})", fila)
+                        
+                        print(f"✅ {tabla} migrada: {len(datos)} registros")
+                    except Exception as e:
+                        print(f"⚠️ Error migrando {tabla}: {e}")
+            
+            conn_new.commit()
+            
+            # 8. VERIFICACIÓN FINAL
+            print("\n🔍 VERIFICANDO MIGRACIÓN...")
+            
+            # Verificar distribución por cajas
+            cursor_new.execute('''
+                SELECT 
+                    c.parte_fija,
+                    COUNT(DISTINCT c.id) as total_cajas,
+                    SUM(c.total_escaneados) as total_escaneados,
+                    AVG(c.total_escaneados) as promedio_por_caja,
+                    MIN(c.total_escaneados) as minimo_por_caja,
+                    MAX(c.total_escaneados) as maximo_por_caja
+                FROM contador_cajas c
+                WHERE c.parte_fija IS NOT NULL
+                GROUP BY c.parte_fija
+                ORDER BY c.parte_fija
+            ''')
+            
+            distribucion = cursor_new.fetchall()
+            
+            print("\n📈 DISTRIBUCIÓN DE CAJAS POR PARTE:")
+            print("=" * 80)
+            print(f"{'Parte Fija':<20} {'Cajas':<8} {'Total':<8} {'Promedio':<10} {'Mín':<6} {'Máx':<6}")
+            print("-" * 80)
+            
+            for parte_fija, cajas, total, promedio, minimo, maximo in distribucion:
+                print(f"{parte_fija:<20} {cajas:<8} {total:<8} {promedio:<10.1f} {minimo:<6} {maximo:<6}")
+            
+            # Verificar códigos identificadores únicos
+            cursor_new.execute('''
+                SELECT codigo_identificador, COUNT(*) 
+                FROM contador_cajas 
+                GROUP BY codigo_identificador 
+                HAVING COUNT(*) > 1
+            ''')
+            
+            duplicados = cursor_new.fetchall()
+            
+            if duplicados:
+                print(f"\n⚠️ CÓDIGOS IDENTIFICADORES DUPLICADOS: {len(duplicados)}")
+                for codigo, count in duplicados:
+                    print(f"   ❌ {codigo}: {count} veces")
+            else:
+                print("\n✅ Todos los códigos identificadores son únicos")
+            
+            # Verificar escaneos sin sesion_id
+            cursor_new.execute('SELECT COUNT(*) FROM escaneos WHERE sesion_id IS NULL')
+            escaneos_sin_sesion = cursor_new.fetchone()[0]
+            print(f"\n📊 Escaneos sin sesion_id: {escaneos_sin_sesion}")
+            
+            # Verificar integridad referencial
+            cursor_new.execute('''
+                SELECT COUNT(*) 
+                FROM escaneos e
+                LEFT JOIN contador_cajas c ON e.sesion_id = c.id
+                WHERE e.sesion_id IS NOT NULL AND c.id IS NULL
+            ''')
+            sesiones_invalidas = cursor_new.fetchone()[0]
+            print(f"📊 Sesion_id inválidas: {sesiones_invalidas}")
+            
+            # Verificar que todos los escaneos tengan caja asignada
+            cursor_new.execute('SELECT COUNT(DISTINCT parte_fija) FROM escaneos')
+            partes_en_escaneos = cursor_new.fetchone()[0]
+            
+            cursor_new.execute('SELECT COUNT(DISTINCT parte_fija) FROM contador_cajas')
+            partes_en_cajas = cursor_new.fetchone()[0]
+            
+            print(f"\n📊 Partes fijas en escaneos: {partes_en_escaneos}")
+            print(f"📊 Partes fijas en cajas: {partes_en_cajas}")
+            
+            if partes_en_escaneos == partes_en_cajas:
+                print("✅ Todas las partes tienen cajas asignadas")
+            else:
+                print(f"⚠️ Problema: {partes_en_escaneos - partes_en_cajas} partes sin cajas")
+            
+            conn_old.close()
+            conn_new.close()
+            
+            print("\n🎉 MIGRACIÓN COMPLETA EXITOSA!")
+            
+            # 9. CREAR BACKUP DE LA BASE DE DATOS VIEJA
+            try:
+                backup_path = recurso_absoluto(f"auditek_sistema_old_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
+                shutil.copy2(self.db_old_path, backup_path)
+                print(f"💾 Backup creado en: {backup_path}")
+            except Exception as e:
+                print(f"⚠️ No se pudo crear backup: {e}")
+            
+        except Exception as e:
+            print(f"❌ ERROR CRÍTICO en migración: {e}")
+            import traceback
+            traceback.print_exc()
+            
+            # Como fallback, crear esquema vacío
+            self.crear_esquema_completo()
+
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+    def migrar_datos_existentes(self):
+        """MÉTODO SIMPLIFICADO - Solo productos por ahora"""
+        try:
+            print("🔍 Verificando si hay datos para migrar...")
+            
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            cursor.execute('SELECT COUNT(*) FROM escaneos')
+            count = cursor.fetchone()[0]
+            
+            if count == 0:
+                print("📦 Tabla productos vacía, intentando migrar...")
+                self._migrar_productos_simple()
+            else:
+                print(f"✅ Ya hay {count} productos en la BD")
+            
+            conn.close()
+            
+        except Exception as e:
+            print(f"⚠️ Error en migración: {e}")
+
+    def _migrar_productos_simple(self):
+        """Método interno para migrar productos - SOLO CSV"""
+        try:
+            archivo_csv = 'codigos_escaneados.csv'
+            ruta_csv = recurso_absoluto(archivo_csv)
+            
+            if os.path.exists(ruta_csv):
+                print(f"📁 Encontrado archivo CSV: {archivo_csv}")
+                self._migrar_desde_csv(ruta_csv)
+            else:
+                print(f"📭 No se encontró: {archivo_csv}")
+                print("⚠️ No se migrarán productos (archivo CSV no encontrado)")
+                
+        except Exception as e:
+            print(f"❌ Error migrando desde CSV: {e}")
+
+    def _migrar_desde_csv(self, ruta_csv):
+        """Migra EXCLUSIVAMENTE desde codigos_escaneados.csv"""
+        try:
+            print(f"📊 Leyendo CSV: {ruta_csv}")
+            
+            df = pd.read_csv(ruta_csv)
+            print(f"📊 Total filas en CSV: {len(df)}")
+            print(f"📋 Columnas disponibles: {list(df.columns)}")
+            
+            if len(df) == 0:
+                print("⚠️ CSV está vacío, no hay datos para migrar")
+                return
+            
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            columna_codigo = self._detectar_columna_codigo_csv(df)
+            
+            if not columna_codigo:
+                print("❌ No se pudo detectar columna de códigos en CSV")
+                conn.close()
+                return
+            
+            print(f"🎯 Usando columna: '{columna_codigo}' para códigos")
+            
+            migrados = 0
+            print("\n📥 Migrando códigos desde CSV...")
+            
+            for index, fila in df.iterrows():
+                codigo = str(fila[columna_codigo]).strip()
+                
+                if not self._es_codigo_valido_csv(codigo):
+                    continue
+                
+                try:
+                    cursor.execute('''
+                        INSERT OR IGNORE INTO escaneos (codigo)
+                        VALUES (?)
+                    ''', (codigo,))<Z
+                    
+                    migrados += 1
+                    
+                    if migrados <= 5:
+                        print(f"   ✅ Migrado: {codigo}")
+                        
+                except Exception as e:
+                    pass
+            
+            conn.commit()
+            conn.close()
+            
+            print(f"\n🎉 MIGRACIÓN CSV COMPLETADA")
+            print(f"📊 Total códigos migrados: {migrados}")
+            
+            self._verificar_migracion_csv()
+            
+        except Exception as e:
+            print(f"❌ ERROR en migración CSV: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def _detectar_columna_codigo_csv(self, df):
+        """Detecta la columna que contiene códigos en CSV"""
+        posibles_nombres = [
+            'codigo', 'código', 'Codigo', 'Código', 'CODIGO',
+            'codigo_cliente', 'Código Cliente', 'codigo_cliente',
+            'SKU', 'Producto', 'producto', 'Item', 'item',
+            'CódigoProducto', 'CodigoProducto', 'codigo_producto'
+        ]
+        
+        for col in df.columns:
+            col_lower = str(col).lower().strip()
+            for posible in posibles_nombres:
+                if posible.lower() == col_lower:
+                    return col
+                if posible.lower() in col_lower:
+                    return col
+        
+        for col in df.columns:
+            if 'codigo' in str(col).lower():
+                return col
+        
+        for col in df.columns:
+            if 'código' in str(col).lower():
+                return col
+        
+        if len(df.columns) > 0:
+            print(f"⚠️ No se detectó columna de códigos, usando primera columna: '{df.columns[0]}'")
+            return df.columns[0]
+        
+        return None
+
+    def _es_codigo_valido_csv(self, codigo):
+        """Valida si un código es válido para migrar desde CSV"""
+        if pd.isna(codigo):
+            return False
+        
+        codigo_str = str(codigo).strip()
+        
+        if len(codigo_str) < 2:
+            return False
+        
+        invalidos = ['nan', 'null', 'none', '', 'na', '#n/a', '#ref!', '-', 
+                    'sin codigo', 'sin código', 'ninguno', 'null', 'undefined']
+        
+        if codigo_str.lower() in invalidos:
+            return False
+        
+        if codigo_str.isdigit() and len(codigo_str) < 5:
+            return False
+        
+        return True
+
+    def _verificar_migracion_csv(self):
+        """Verifica la migración desde CSV"""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            cursor.execute('SELECT COUNT(*) FROM codigos')
+            total = cursor.fetchone()[0]
+            
+            cursor.execute('SELECT codigo_cliente FROM codigos LIMIT 10')
+            ejemplos = cursor.fetchall()
+            
+            print(f"\n📊 VERIFICACIÓN MIGRACIÓN CSV:")
+            print(f"   Total productos en base de datos: {total}")
+            
+            if total > 0:
+                print(f"   Primeros {min(10, total)} códigos migrados:")
+                for i, (codigo,) in enumerate(ejemplos, 1):
+                    print(f"   {i}. {codigo}")
+            else:
+                print("   ⚠️ No se migraron códigos")
+            
+            conn.close()
+            
+        except Exception as e:
+            print(f"❌ Error en verificación: {e}")
+
+-----------------------------------------------------------------------------------------------------------
+    def ver_detalle_caja(self):
+        """Muestra los detalles de la caja seleccionada"""
+        seleccion = self.lista_cajas.curselection()
+        if not seleccion:
+            messagebox.showwarning("Advertencia", "Selecciona una caja de la lista")
+            return
+        
+        texto = self.lista_cajas.get(seleccion[0])
+        
+        if " - " in texto:
+            partes = texto.split(" - ")
+            if partes[0].startswith("#"):
+                numero_caja = int(partes[0][1:])
+                
+                cajas = self.app_bloqueo.contador_cajas.obtener_cajas_activas()
+                for caja in cajas:
+                    if caja[0] == numero_caja:
+                        caja_info = {
+                            'numero_caja': caja[0],
+                            'codigo_identificador': caja[1],
+                            'parte_fija': caja[2],
+                            'total_escaneados': caja[3],
+                            'fecha_completado': caja[4]
+                        }
+                        self.mostrar_detalle_caja(caja_info)
+                        return
+        
+        messagebox.showerror("Error", "No se pudo obtener información de la caja")
+    
+    def mostrar_detalle_caja(self, caja_info):
+        """Muestra una ventana con los detalles de una caja"""
+        if self.ventana_detalle and self.ventana_detalle.winfo_exists():
+            self.ventana_detalle.destroy()
+        
+        self.ventana_detalle = tk.Toplevel(self.root)
+        self.ventana_detalle.title(f"📦 DETALLE CAJA #{caja_info['numero_caja']}")
+        self.ventana_detalle.geometry("800x600+400+150")
+        self.ventana_detalle.configure(bg='#f5f5f5')
+        self.ventana_detalle.resizable(True, True)
+        self.ventana_detalle.attributes("-topmost", True)
+        
+        main_frame = tk.Frame(self.ventana_detalle, bg='#f5f5f5', padx=20, pady=20)
+        main_frame.pack(fill="both", expand=True)
+        
+        info_frame = tk.Frame(main_frame, bg='#e8f4fd', relief='solid', borderwidth=1, padx=15, pady=15)
+        info_frame.pack(fill='x', pady=(0, 15))
+        
+        tk.Label(info_frame, text=f"📦 CAJA #{caja_info['numero_caja']}", 
+                font=("Segoe UI", 14, "bold"),
+                bg='#e8f4fd', fg='#2196F3').pack(anchor='w')
+        
+        tk.Label(info_frame, text=f"🔖 Código: {caja_info['codigo_identificador']}", 
+                font=("Segoe UI", 11),
+                bg='#e8f4fd', fg='#333333').pack(anchor='w', pady=(5, 0))
+        
+        tk.Label(info_frame, text=f"📋 Parte: {caja_info['parte_fija']}", 
+                font=("Segoe UI", 11),
+                bg='#e8f4fd', fg='#333333').pack(anchor='w')
+        
+        tk.Label(info_frame, text=f"📊 Total Piezas: {caja_info['total_escaneados']}", 
+                font=("Segoe UI", 11),
+                bg='#e8f4fd', fg='#333333').pack(anchor='w')
+        
+        tk.Label(info_frame, text=f"📅 Fecha: {caja_info['fecha_completado']}", 
+                font=("Segoe UI", 11),
+                bg='#e8f4fd', fg='#333333').pack(anchor='w')
+        
+        codigos_frame = tk.Frame(main_frame, bg='#f5f5f5')
+        codigos_frame.pack(fill='both', expand=True, pady=(0, 15))
+        
+        tk.Label(codigos_frame, text=f"📋 CÓDIGOS ({caja_info['total_escaneados']}):", 
+                font=("Segoe UI", 11, "bold"),
+                bg='#f5f5f5', fg='#333333').pack(anchor='w', pady=(0, 10))
+        
+        columns = ('#', 'Código', 'Fecha/Hora')
+        tree = ttk.Treeview(codigos_frame, columns=columns, show='headings', height=15)
+        
+        tree.heading('#', text='#')
+        tree.heading('Código', text='CÓDIGO')
+        tree.heading('Fecha/Hora', text='FECHA/HORA')
+        
+        tree.column('#', width=50, anchor='center')
+        tree.column('Código', width=300)
+        tree.column('Fecha/Hora', width=150)
+        
+        codigos = self.app_bloqueo.contador_cajas.obtener_codigos_por_caja(
+            codigo_identificador=caja_info['codigo_identificador']
+        )
+        
+        for i, (codigo, fecha, usuario) in enumerate(codigos, 1):
+            tree.insert('', 'end', values=(i, codigo, fecha))
+        
+        vsb = ttk.Scrollbar(codigos_frame, orient="vertical", command=tree.yview)
+        hsb = ttk.Scrollbar(codigos_frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        
+        tree.grid(row=0, column=0, sticky='nsew')
+        vsb.grid(row=0, column=1, sticky='ns')
+        hsb.grid(row=1, column=0, sticky='ew')
+        
+        codigos_frame.grid_rowconfigure(0, weight=1)
+        codigos_frame.grid_columnconfigure(0, weight=1)
+        
+        btn_frame = tk.Frame(main_frame, bg='#f5f5f5')
+        btn_frame.pack(fill='x')
+        
+        btn_exportar = tk.Button(btn_frame, text="📤 Exportar a Excel", 
+                               command=lambda: self.exportar_caja_excel(caja_info, codigos),
+                               font=("Segoe UI", 11),
+                               bg="#2196F3", fg="white",
+                               padx=15, pady=5)
+        btn_exportar.pack(side='left', padx=(0, 10))
+        
+        btn_eliminar = tk.Button(btn_frame, text="🗑️ Eliminar esta Caja", 
+                               command=lambda: self.eliminar_caja_desde_detalle(caja_info),
+                               font=("Segoe UI", 11),
+                               bg="#f44336", fg="white",
+                               padx=15, pady=5)
+        btn_eliminar.pack(side='left', padx=(0, 10))
+        
+        btn_cerrar = tk.Button(btn_frame, text="Cerrar", 
+                             command=self.ventana_detalle.destroy,
+                             font=("Segoe UI", 11),
+                               bg="#757575", fg="white",
+                               padx=15, pady=5)
+        btn_cerrar.pack(side='right')
+        
+        print(f"📋 Mostrando detalles de caja #{caja_info['numero_caja']} - {len(codigos)} códigos")
+    
+    def exportar_caja_excel(self, caja_info, codigos):
+        """Exporta los códigos de una caja a Excel"""
+        try:
+            fecha_actual = datetime.now().strftime("%Y%m%d_%H%M%S")
+            nombre_archivo = f"Caja_{caja_info['numero_caja']}_{caja_info['codigo_identificador']}_{fecha_actual}.xlsx"
+            excel_path = recurso_absoluto(nombre_archivo)
+            
+            wb = Workbook()
+            ws = wb.active
+            ws.title = f"Caja #{caja_info['numero_caja']}"
+            
+            ws['A1'] = f"CAJA #{caja_info['numero_caja']}"
+            ws['A1'].font = Font(bold=True, size=14)
+            
+            ws['A2'] = f"Código: {caja_info['codigo_identificador']}"
+            ws['A3'] = f"Parte: {caja_info['parte_fija']}"
+            ws['A4'] = f"Total Piezas: {caja_info['total_escaneados']}"
+            ws['A5'] = f"Fecha: {caja_info['fecha_completado']}"
+            ws['A6'] = f"Fecha Exportación: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+            
+            headers = ['#', 'Código', 'Fecha/Hora', 'Usuario']
+            for col, header in enumerate(headers, 1):
+                cell = ws.cell(row=8, column=col, value=header)
+                cell.font = Font(bold=True)
+                cell.fill = PatternFill(start_color="DDDDDD", end_color="DDDDDD", fill_type="solid")
+            
+            for row_idx, (codigo, fecha, usuario) in enumerate(codigos, 9):
+                ws.cell(row=row_idx, column=1, value=row_idx - 8)
+                ws.cell(row=row_idx, column=2, value=codigo)
+                ws.cell(row=row_idx, column=3, value=fecha)
+                ws.cell(row=row_idx, column=4, value=usuario)
+            
+            for column in ws.columns:
+                max_length = 0
+                column_letter = column[0].column_letter
+                for cell in column:
+                    try:
+                        if len(str(cell.value)) > max_length:
+                            max_length = len(str(cell.value))
+                    except:
+                        pass
+                adjusted_width = min(max_length + 2, 50)
+                ws.column_dimensions[column_letter].width = adjusted_width
+            
+            wb.save(excel_path)
+            
+            messagebox.showinfo("✅ Exportación Exitosa", 
+                              f"Caja exportada exitosamente:\n\n{excel_path}")
+            print(f"📤 Caja #{caja_info['numero_caja']} exportada a Excel")
+            
+        except Exception as e:
+            messagebox.showerror("Error", f"❌ Error al exportar: {str(e)}")
+            print(f"❌ Error exportando caja: {e}")
+
+    def mostrar_parciales(self):
+        """Muestra la ventana principal de Parciales"""
+        if self.ventana_parciales and self.ventana_parciales.winfo_exists():
+            self.ventana_parciales.lift()
+            self.ventana_parciales.focus_force()
+            return
+            
+        self.ventana_parciales = tk.Toplevel(self.root)
+        self.ventana_parciales.title("📦 GESTIÓN DE PARCIALES")
+        self.ventana_parciales.geometry("600x500+500+200")
+        self.ventana_parciales.configure(bg='#f5f5f5')
+        self.ventana_parciales.resizable(False, False)
+        self.ventana_parciales.attributes("-topmost", True)
+        
+        self.ventana_parciales.protocol("WM_DELETE_WINDOW", self.cerrar_ventana_parciales)
+        
+        main_frame = tk.Frame(self.ventana_parciales, bg='#f5f5f5', padx=20, pady=20)
+        main_frame.pack(fill="both", expand=True)
+        
+        titulo = tk.Label(main_frame, text="📦 GESTIÓN DE PARCIALES", 
+                         font=("Segoe UI", 16, "bold"),
+                         bg='#f5f5f5', fg='#2c3e50')
+        titulo.pack(pady=(0, 20))
+        
+        instrucciones = tk.Label(main_frame, 
+                               text="1. Escanea un código para ver su parcial\n2. Selecciona una caja para ver detalles\n3. Puedes eliminar cajas completas",
+                               font=("Segoe UI", 11),
+                               bg='#f5f5f5', fg='#333333',
+                               justify="left")
+        instrucciones.pack(pady=(0, 20))
+        
+        scan_frame = tk.Frame(main_frame, bg='#f5f5f5')
+        scan_frame.pack(fill='x', pady=(0, 15))
+        
+        tk.Label(scan_frame, text="Escanear código:", 
+                font=("Segoe UI", 11, "bold"),
+                bg='#f5f5f5', fg='#333333').pack(anchor='w')
+        
+        self.entry_codigo_scan = tk.Entry(scan_frame, 
+                                        font=("Segoe UI", 12),
+                                        width=40)
+        self.entry_codigo_scan.pack(fill='x', pady=(5, 0))
+        self.entry_codigo_scan.bind('<Return>', self.buscar_por_codigo)
+        
+        btn_scan = tk.Button(scan_frame, text="🔍 Buscar Parcial", 
+                           command=self.buscar_por_codigo,
+                           font=("Segoe UI", 11),
+                           bg="#2196F3", fg="white",
+                           padx=15, pady=5)
+        btn_scan.pack(pady=(10, 0))
+        
+        separator = ttk.Separator(main_frame, orient='horizontal')
+        separator.pack(fill='x', pady=15)
+        
+        cajas_frame = tk.Frame(main_frame, bg='#f5f5f5')
+        cajas_frame.pack(fill='both', expand=True, pady=(0, 15))
+        
+        tk.Label(cajas_frame, text="📋 CAJAS ACTIVAS:", 
+                font=("Segoe UI", 11, "bold"),
+                bg='#f5f5f5', fg='#333333').pack(anchor='w', pady=(0, 10))
+        
+        lista_frame = tk.Frame(cajas_frame, bg='white', relief='solid', borderwidth=1)
+        lista_frame.pack(fill='both', expand=True)
+        
+        self.lista_cajas = tk.Listbox(lista_frame, 
+                                    font=("Segoe UI", 10),
+                                    height=8)
+        self.lista_cajas.pack(side='left', fill='both', expand=True)
+        
+        scrollbar = tk.Scrollbar(lista_frame)
+        scrollbar.pack(side='right', fill='y')
+        self.lista_cajas.config(yscrollcommand=scrollbar.set)
+        scrollbar.config(command=self.lista_cajas.yview)
+        
+        btn_frame = tk.Frame(main_frame, bg='#f5f5f5')
+        btn_frame.pack(fill='x')
+        
+        btn_ver = tk.Button(btn_frame, text="👁️ Ver Detalles", 
+                          command=self.ver_detalle_caja,
+                          font=("Segoe UI", 11),
+                          bg="#4CAF50", fg="white",
+                          padx=15, pady=5)
+        btn_ver.pack(side='left', padx=(0, 10))
+        
+        btn_eliminar = tk.Button(btn_frame, text="🗑️ Eliminar Caja", 
+                               command=self.solicitar_eliminar_caja,
+                               font=("Segoe UI", 11),
+                               bg="#f44336", fg="white",
+                               padx=15, pady=5)
+        btn_eliminar.pack(side='left', padx=(0, 10))
+        
+        btn_refrescar = tk.Button(btn_frame, text="🔄 Refrescar", 
+                                command=self.cargar_cajas_activas,
+                                font=("Segoe UI", 11),
+                                bg="#FF9800", fg="white",
+                                padx=15, pady=5)
+        btn_refrescar.pack(side='left')
+        
+        self.cargar_cajas_activas()
+        
+        self.ventana_parciales.grab_set()
+        self.ventana_parciales.focus_force()
+        self.entry_codigo_scan.focus()
+        
+        print("✅ Ventana de Parciales abierta")
+---------------------------------------------------------------------------------------------------------------
+
+AGREGAR ESTA NUEVA CONTRAASEÑA PARA CERRAR EL PROGRAMA 
+
+CONTRASENA_CERRAR = "Cierre12%"
+
+
+A ESTAS UBICACIONES :
+
+    def intentar_cerrar_mouse(self):
+        def validar():
+            if entry.get() == CONTRASENA_CERRAR:
+                print("🔴 CERRANDO MOUSE APP...")
+
+
+
+
+    def intentar_cerrar(self):
+        def validar():
+            if entry.get() == CONTRASENA_CERRAR:
+                print("🔴 CERRANDO APLICACIÓN COMPLETA...")
+
+
+
+AGREGAR BLOQUEO DE TECLAS CUANDO SE MANDA LAS FILAS 
+
+
+    def iniciar_parpadeo_escanero(self):
+        """Inicia el efecto de parpadeo para el borde de ESCANEO"""
+        if not self.parpadeo_escanero_activo:
+            self.parpadeo_escanero_activo = True
+            self.parpadeando_escanero = True
+            self.ejecutar_parpadeo_escanero()
+            # MOSTRAR MANITA AL INICIAR PARPADEO
+            bloqueador.desactivar_bloqueo_teclado()
+            bloqueador.activar_bloqueo_teclado_especial()
+            self.mostrar_manita_escanero()  # <-- Esto debe llamar al método definido
+            print("🎯 INICIANDO PARPADEO DE BORDE EN ESCANEO")
+
+
+    def ejecutar_secuencia_nicelabel_con_bloqueo(self, fila_excel, fila_znl, fila_sql, cantidad_copias):
+        """Ejecuta la secuencia completa en NiceLabel con bloqueo separado"""
+        print(f"\n🎬 INICIANDO SECUENCIA NICELABEL CON BLOQUEO SEPARADO:")
+        print(f"  • Fila Excel: {fila_excel}")
+        print(f"  • Fila ZNL: {fila_znl}")
+        print(f"  • Fila SQL: {fila_sql}")
+        print(f"  • Copias (ENTERs): {cantidad_copias}")
+        
+        import pyautogui
+        import pyperclip
+        import time
+        
+        # Función para escribir fila con bloqueo controlado del mouse
+        def escribir_fila_con_bloqueo(valor_fila):
+            print(f"  📝 Escribiendo fila: {valor_fila}")
+            bloqueador.activar_bloqueo_teclado()
+            # Bloqueamos SOLO el mouse durante la escritura
+            bloqueador.activar_bloqueo_mouse()
+            self.ocultar_ventana_pequena()
+            try:
+                pyautogui.moveTo(COORD_X, COORD_Y)
+                # DESBLOQUEAR mouse para permitir el doble clic
+                bloqueador.desactivar_bloqueo_mouse()
+                pyautogui.click(clicks=2)  # Doble clic para seleccionar todo
+                # VOLVER A BLOQUEAR mouse después del clic
+                bloqueador.activar_bloqueo_mouse()
+                
+                pyautogui.hotkey("ctrl", "a")
+                time.sleep(0.1)
+                pyautogui.press("delete")
+                time.sleep(0.1)
+                pyperclip.copy(str(valor_fila))
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.1)
+                pyautogui.press("enter")
+                time.sleep(TIEMPO_BLOQUEO_ESCRITURA)
+            finally:
+                # DESACTIVAR solo el bloqueo del mouse después de escritura
+                time.sleep(0.5)
+            self.mostrar_ventana_pequena()
+            bloqueador.desactivar_bloqueo_mouse()
+
+        # Función para presionar TABs con bloqueo de mouse
+        def presionar_tabs_con_bloqueo(num_tabs, flecha_derecha=False):
+            # BLOQUEAR solo mouse para TABs
+            bloqueador.activar_bloqueo_teclado()
+            bloqueador.activar_bloqueo_mouse()
+            print(f"  ↪️  {num_tabs} TAB + {'Flecha derecha' if flecha_derecha else ''}")
+
+            try:
+                pyautogui.press("tab", presses=num_tabs, interval=0.2)
+                time.sleep(0.3)
+                
+                if flecha_derecha:
+                    pyautogui.press("right")
+                    time.sleep(TIEMPO_BLOQUEO_TAB)
+                else:
+                    time.sleep(0.5)
+            finally:
+                # DESBLOQUEAR mouse después de TABs
+                time.sleep(0.5)
+        
+        # Función para presionar ENTERs con bloqueo de mouse
+        def presionar_enter_con_bloqueo(cantidad):
+            # BLOQUEAR solo mouse para ENTERs
+            bloqueador.activar_bloqueo_teclado()
+            bloqueador.activar_bloqueo_mouse()
+            print(f"  ⏎  ENTER(s) para copias: {cantidad}")
+            
+            try:
+                for i in range(cantidad):
+                    print(f"    ENTER {i+1}/{cantidad}")
+                    pyautogui.press("enter")
+                    time.sleep(TIEMPO_BLOQUEO_ENTER)
+            finally:
+                # DESBLOQUEAR mouse después de ENTERs
+                time.sleep(0.5)
+        
+        # ✅ Verificar que NiceLabel esté enfocado
+        if not self.enfocar_nicelabel():
+            print("❌ No se pudo enfocar NiceLabel")
+            return False
+        
+        # PASO 1: Fila Excel
+        print(f"\n1️⃣  PASO 1 - Fila Excel (teclado bloqueado, mouse controlado):")
+        escribir_fila_con_bloqueo(fila_excel)
+        
+        # 9 TAB + Flecha derecha (como en el original)
+        presionar_tabs_con_bloqueo(9, flecha_derecha=True)
+        
+        # PASO 2: Fila ZNL
+        print(f"\n2️⃣  PASO 2 - Fila ZNL (teclado bloqueado, mouse controlado):")
+        escribir_fila_con_bloqueo(fila_znl)
+        
+        # 9 TAB + Flecha derecha
+        presionar_tabs_con_bloqueo(9, flecha_derecha=True)
+        
+        # PASO 3: Fila SQL
+        print(f"\n3️⃣  PASO 3 - Fila SQL (AUFNR) (teclado bloqueado, mouse controlado):")
+        escribir_fila_con_bloqueo(fila_sql)
+        
+        # 2 TAB (sin flecha derecha)
+        presionar_tabs_con_bloqueo(1, flecha_derecha=False)
+        
+        # PASO 4: ENTERs para copias (usando cantidad_copias = 1 por ahora)
+        
+        print(f"\n✅ Secuencia con bloqueo separado completada")
+        return True
+
+        def rehabilitar_entrada(self):
+            """Rehabilita la entrada de mouse después de un error"""
+            try:
+                self.entrada_mouse.config(state="normal")
+                self.entrada_mouse.delete(0, tk.END)
+                self.entrada_mouse.focus()
+                self.iniciar_parpadeo_mouse()
+            except:
+                pass
+
+
+-------------------------------------------------------------------------------------------------------------------------------------
+
+ ELIMINAR
+
+ #mostrar_mensaje_instancia_duplicada()
+
+
+def mostrar_mensaje_instancia_duplicada():
+    """Muestra mensaje de instancia duplicada de forma segura"""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(
+            "Programa ya en ejecución",
+            "❌ 'Auditek Etiquetas' ya está abierto.\n\n"
+            "Busca la ventana en la barra de tareas o cierra la instancia anterior."
+        )
+        root.destroy()
+    except:
+        print("\n" + "="*60)
+        print("🚫 ERROR: PROGRAMA YA ABIERTO")
+        print("="*60)
+        print("'Auditek Etiquetas' ya está ejecutándose.")
+        print("\nSolución:")
+        print("1. Busca el icono en la barra de tareas")
+        print("2. Minimiza otras ventanas para encontrarlo")
+        print("3. Cierra la instancia anterior si es necesario")
+        print("="*60)
+        
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except:
+            pass
+        
+        time.sleep(5)
+
+
+------------------------------------------------------------------------------------------------------------------------------------------------------
+MODIFICAR
+    def buscar_en_excel(self, ruta_base, sap_material_no):
+        """
+        Busca el código SAP en el Excel ubicado en la ruta remota
+        que viene de la base de datos (FileLocation)
+        """
+        try:
+            # Construir la ruta completa al archivo Excel
+            # Normalizar la ruta base (eliminar barras invertidas duplicadas, etc.)
+            ruta_base = str(ruta_base).replace('\\', '/').strip()
+            
+            # Asegurar que la ruta termine con '/'
+            if not ruta_base.endswith('/'):
+                ruta_base += '/'
+            
+            # Nombre exacto del archivo a buscar
+            nombre_archivo = 'Etiqueta AUDI interna.xlsx'
+            ruta_completa = ruta_base + nombre_archivo
+            
+            print(f"🔍 BUSCANDO ARCHIVO EXCEL EN RUTA REMOTA:")
+            print(f"   • Ruta base: {ruta_base}")
+            print(f"   • Archivo: {nombre_archivo}")
+            print(f"   • Ruta completa: {ruta_completa}")
+            
+            # Verificar si el archivo existe
+            if not os.path.exists(ruta_completa):
+                print(f"❌ Archivo no encontrado en: {ruta_completa}")
+                
+                # Intentar con mayúsculas/minúsculas diferentes (Windows no distingue)
+                try:
+                    # Listar archivos en el directorio
+                    directorio = os.path.dirname(ruta_completa)
+                    if os.path.exists(directorio):
+                        archivos = os.listdir(directorio)
+                        print(f"📋 Archivos en el directorio:")
+                        for arch in archivos:
+                            if 'etiqueta' in arch.lower() and 'audi' in arch.lower() and 'interna' in arch.lower():
+                                if arch.endswith('.xlsx'):
+                                    ruta_completa = os.path.join(directorio, arch)
+                                    print(f"✅ Encontrado archivo alternativo: {arch}")
+                                    break
+                except Exception as e:
+                    print(f"⚠️ Error listando directorio: {e}")
+                
+                # Si aún no existe, intentar con .xls como fallback
+                if not os.path.exists(ruta_completa):
+                    ruta_completa = ruta_base + 'Etiqueta AUDI interna.xls'
+                    if os.path.exists(ruta_completa):
+                        print(f"✅ Usando archivo .xls como fallback: {ruta_completa}")
+                    else:
+                        print(f"❌ Tampoco se encontró {ruta_completa}")
+                        return {
+                            'success': False, 
+                            'mensaje': f"Archivo Excel no encontrado en ruta remota:\n{ruta_completa}"
+                        }
+            
+            print(f"✅ Archivo Excel encontrado: {ruta_completa}")
+            
+            # CARGAR EL ARCHIVO EXCEL DESDE LA RUTA REMOTA
+            try:
+                # Intentar cargar con pandas
+                df_excel = pd.read_excel(ruta_completa)
+                print(f"📊 Excel cargado exitosamente desde ruta remota")
+                print(f"📊 Total de filas: {len(df_excel)}")
+                print(f"📊 Columnas disponibles: {list(df_excel.columns)}")
+                
+                # === NUEVO: Extraer imágenes si es un archivo .xlsx ===
+                imagenes_extraidas = []
+                if ruta_completa.lower().endswith('.xlsx'):
+                    try:
+                        with zipfile.ZipFile(ruta_completa, 'r') as archivo_zip:
+                            archivos_media = [f for f in archivo_zip.namelist() if f.startswith("xl/media/")]
+                            archivos_media.sort()
+                            
+                            print(f"🖼️  Encontradas {len(archivos_media)} imágenes en el Excel")
+                            
+                            for nombre_imagen in archivos_media:
+                                try:
+                                    datos_imagen = archivo_zip.read(nombre_imagen)
+                                    imagen = Image.open(io.BytesIO(datos_imagen))
+                                    imagenes_extraidas.append(imagen)
+                                except Exception as e:
+                                    print(f"⚠️ Error extrayendo imagen {nombre_imagen}: {e}")
+                                    imagenes_extraidas.append(None)
+                            
+                            # Guardar las imágenes en el DataFrame como atributo
+                            df_excel.imagenes = imagenes_extraidas
+                            print(f"✅ {len(imagenes_extraidas)} imágenes extraídas y guardadas")
+                            
+                    except Exception as e:
+                        print(f"⚠️ Error extrayendo imágenes del Excel: {e}")
+                        df_excel.imagenes = []
+                else:
+                    df_excel.imagenes = []
+                    print("⚠️ El archivo no es .xlsx, no se pueden extraer imágenes")
+            
+            except Exception as e:
+                print(f"❌ Error cargando Excel: {e}")
+                return {
+                    'success': False,
+                    'mensaje': f"Error al cargar el archivo Excel: {str(e)}"
+                }
+            
+            # ===== LÓGICA DE BÚSQUEDA (EXACTAMENTE IGUAL QUE ANTES) =====
+            print(f"\n🔍 INICIO BÚSQUEDA EN EXCEL REMOTO: '{sap_material_no}'")
+            
+            # Hacer una copia para no modificar el original
+            df_busqueda = df_excel.copy()
+            
+            # Convertir todo a texto y limpiar
+            for col in df_busqueda.columns:
+                df_busqueda[col] = df_busqueda[col].astype(str).str.strip()
+            
+            # BUSCAR EN COLUMNA 'NUMERO SAP'
+            columna_busqueda = None
+            if 'NUMERO SAP' in df_busqueda.columns:
+                columna_busqueda = 'NUMERO SAP'
+                print(f"  ✅ Columna encontrada: 'NUMERO SAP'")
+            else:
+                # Buscar columnas alternativas
+                columnas_con_sap = [col for col in df_busqueda.columns if 'SAP' in col.upper()]
+                if columnas_con_sap:
+                    columna_busqueda = columnas_con_sap[0]
+                    print(f"  ✅ Usando columna alternativa: '{columna_busqueda}'")
+                else:
+                    columna_busqueda = df_busqueda.columns[0]
+                    print(f"  ⚠️  Usando primera columna: '{columna_busqueda}'")
+            
+            # 1. Búsqueda exacta
+            mask_exacta = df_busqueda[columna_busqueda] == sap_material_no
+            resultados_exactos = df_busqueda[mask_exacta]
+            
+            if not resultados_exactos.empty:
+                print(f"  ✅ ENCONTRADO EXACTO: {len(resultados_exactos)} registro(s)")
+                resultados = resultados_exactos.copy()
+                resultados['FilaExcel'] = resultados.index + 1
+            else:
+                print(f"  ⚠️  No encontrado exactamente. Buscando variaciones...")
+                
+                # 2. Búsqueda por parte media (para códigos con guiones)
+                if '-' in sap_material_no:
+                    partes = sap_material_no.split('-')
+                    if len(partes) >= 2:
+                        parte_media = partes[1]
+                        print(f"  🔍 Buscando parte media: '{parte_media}'")
+                        
+                        mask_media = df_busqueda[columna_busqueda].str.contains(parte_media, na=False)
+                        resultados_media = df_busqueda[mask_media]
+                        
+                        if not resultados_media.empty:
+                            print(f"  ✅ ENCONTRADO POR PARTE MEDIA: {len(resultados_media)} registro(s)")
+                            resultados = resultados_media.copy()
+                            resultados['FilaExcel'] = resultados.index + 2
+                        else:
+                            resultados = None
+                    else:
+                        resultados = None
+                else:
+                    resultados = None
+                
+                # 3. Si aún no hay resultados, buscar en TODAS las columnas
+                if resultados is None or resultados.empty:
+                    print(f"  🔍 Último intento: buscando en TODAS las columnas...")
+                    
+                    for col in df_busqueda.columns:
+                        if col != columna_busqueda:
+                            try:
+                                mask = df_busqueda[col].str.contains(sap_material_no.replace('-', ''), na=False)
+                                resultados_col = df_busqueda[mask]
+                                
+                                if not resultados_col.empty:
+                                    print(f"  ⚠️  Encontrado en columna alternativa: '{col}'")
+                                    resultados = resultados_col.copy()
+                                    resultados['FilaExcel'] = resultados.index + 2
+                                    break
+                            except:
+                                continue
+            
+            # Verificar si encontramos algo
+            if resultados is None or resultados.empty:
+                print(f"\n❌ NO SE ENCONTRÓ EL CÓDIGO '{sap_material_no}' en el Excel remoto")
+                
+                return {
+                    'success': False, 
+                    'mensaje': f"CÓDIGO SAP '{sap_material_no}' NO ENCONTRADO EN EL EXCEL REMOTO"
+                }
+            
+            # ===== PROCESAR RESULTADOS =====
+            print(f"\n✅ ¡ÉXITO! Encontrados {len(resultados)} registro(s) en Excel remoto")
+            
+            # Si hay múltiples registros, mostrar selector
+            if len(resultados) > 1:
+                print(f"⚠️  Múltiples registros encontrados ({len(resultados)}), mostrando selector...")
+                
+                registro_seleccionado, fila_excel = seleccionar_fila_excel(
+                    resultados, 
+                    sap_material_no,
+                    f"Seleccionar registro Excel para SAP: {sap_material_no}"
+                )
+                
+                if registro_seleccionado is None:
+                    return {'success': False, 'mensaje': "Usuario canceló la selección"}
+                
+                registro_dict = registro_seleccionado.to_dict()
+            else:
+                # Solo un registro
+                registro_dict = resultados.iloc[0].to_dict()
+                fila_excel = int(resultados.iloc[0]['FilaExcel'])
+                print(f"✅ Único registro encontrado - Fila Excel: {fila_excel}")
+            
+            # Buscar código del cliente
+            indice_fila = resultados.index[0] if len(resultados) == 1 else resultados[resultados['FilaExcel'] == fila_excel].index[0]
+            codigo_cliente_excel = self.buscar_codigo_cliente_en_excel(df_excel, indice_fila)
+            
+            # Obtener STD Pack
+            std_pack = 72  # Valor por defecto
+            if 'STD Pack' in df_excel.columns:
+                try:
+                    std_pack_raw = df_excel.iloc[indice_fila]['STD Pack']
+                    if pd.notna(std_pack_raw):
+                        std_pack = int(float(std_pack_raw))
+                except:
+                    pass
+            
+            print(f"\n{'='*50}")
+            print(f"✅ ENCONTRADO EN EXCEL REMOTO:")
+            print(f"   • Ruta: {ruta_completa}")
+            print(f"   • SAP buscado: {sap_material_no}")
+            print(f"   • FILA EXCEL: {fila_excel}")
+            print(f"   • CÓDIGO CLIENTE: {codigo_cliente_excel}")
+            print(f"   • STD Pack: {std_pack}")
+            print(f"{'='*50}\n")
+            
+            return {
+                'success': True,
+                'fila_excel': fila_excel,
+                'std_pack': std_pack,
+                'codigo_cliente': codigo_cliente_excel,
+                'archivo': ruta_completa,
+                'df_excel': df_excel  # Devolver el DataFrame con las imágenes
+            }
+            
+        except Exception as e:
+            print(f"❌ Error en buscar_en_excel: {e}")
+            import traceback
+            traceback.print_exc()
+            error_msg = str(e)
+            return {'success': False, 'mensaje': error_msg}
+
+
+
+    def procesar_aufnr_en_hilo(self, aufnr, letrero):
+        """Procesa el AUFNR en un hilo separado"""
+        try:
+            # 1. CONECTAR A SQL SERVER
+            print("🔌 Conectando a SQL Server...")
+            location_manager = LocationManager()
+            if not location_manager.connect():
+                self.root_mouse.after(0, lambda: self.mostrar_error_conexion(letrero))
+                return
+            
+            # 2. OBTENER DATOS DEL AUFNR (SOLO SAPMaterialNo y FilaSQL)
+            aufnr_data = self.obtener_datos_aufnr(location_manager, aufnr)
+            if not aufnr_data:
+                location_manager.disconnect()
+                self.root_mouse.after(0, lambda: self.mostrar_aufnr_no_encontrado(aufnr, letrero))
+                return
+            
+            sap_material_no = aufnr_data['SAPMaterialNo']
+            fila_sql = aufnr_data['FilaSQL']
+            
+            print(f"✅ SAP Material: {sap_material_no}")
+            print(f"✅ Fila SQL: {fila_sql}")
+            
+            # 3. BUSCAR UBICACIONES EN Z_NLLocations
+            print("🔍 Buscando ubicaciones...")
+            locations = location_manager.get_locations_by_sap(sap_material_no)
+            if not locations:
+                location_manager.disconnect()
+                self.root_mouse.after(0, lambda: self.mostrar_sin_ubicaciones(sap_material_no, letrero))
+                return
+            
+            locations_con_ruta = [loc for loc in locations if loc['File Location']]
+            if not locations_con_ruta:
+                self.root_mouse.after(0, lambda: self.mostrar_sin_rutas(letrero))
+                location_manager.disconnect()
+                return
+
+
+            # SELECCIÓN AUTOMÁTICA DE UBICACIÓN
+            suggested = location_manager.get_suggested_location(locations_con_ruta)
+            if suggested:
+                selected_location = suggested
+            else:
+                selected_location = locations_con_ruta[0]
+            
+            fila_znl = selected_location['FilaNumero']
+            ruta_base = selected_location['File Location']
+            
+            print(f"📍 Ubicación seleccionada:")
+            print(f"   • Fila ZNL: {fila_znl}")
+            print(f"   • Ruta: {ruta_base}")
+            
+            # Cerrar conexión SQL (ya no la necesitamos)
+            location_manager.disconnect()
+            
+            # 4. BUSCAR EN EXCEL (AHORA USA LA RUTA REMOTA)
+            excel_result = self.buscar_en_excel(ruta_base, sap_material_no)
+            
+            if excel_result['success']:
+                fila_excel = excel_result['fila_excel']
+                std_pack = excel_result['std_pack']
+                codigo_cliente_excel = excel_result['codigo_cliente']
+                df_excel = excel_result.get('df_excel')
+                
+                # 🔥 MOSTRAR IMAGEN AQUÍ - USANDO EL EXCEL REMOTO
+                if df_excel is not None and hasattr(df_excel, 'imagenes'):
+                    indice_imagen = fila_excel - 1  # Convertir fila Excel a índice 0-based
+                    if 0 <= indice_imagen < len(df_excel.imagenes):
+                        imagen_pil = df_excel.imagenes[indice_imagen]
+                        if imagen_pil:
+                            # Llamar a mostrar_imagen en el hilo principal
+                            self.root_mouse.after(0, lambda img=imagen_pil: self.establecer_parte_cargada(img))
+                            print(f"✅ Imagen programada para mostrar en UI")
+                        else:
+                            print(f"⚠️ No hay imagen disponible para la fila {fila_excel}")
+                    else:
+                        print(f"⚠️ Índice de imagen {indice_imagen} fuera de rango")
+                else:
+                    print("⚠️ No hay imágenes disponibles en el Excel remoto")
+            
+            # 5. FINALIZAR PROCESO
+            self.root_mouse.after(0, lambda fe=fila_excel, fz=fila_znl, fs=fila_sql, 
+                                        cc=codigo_cliente_excel, sm=sap_material_no, sp=std_pack: 
+                                    self.finalizar_proceso_aufnr(fe, fz, fs, cc, sm, sp))
+            
+        except Exception as e:
+            print(f"❌ Error en procesar_aufnr_en_hilo: {e}")
+            import traceback
+            traceback.print_exc()
+            if letrero:
+                self.root_mouse.after(0, letrero.cerrar_letrero)
+            self.root_mouse.after(0, lambda: self.mostrar_error_general(str(e), letrero))
+
+
+    def mostrar_imagen_desde_excel(self, fila_index, ruta_excel_remoto=None, df_excel=None):
+        """
+        Muestra la imagen de la fila específica del Excel
+        Ahora puede trabajar con archivo remoto o DataFrame
+        """
+        try:
+            # Caso 1: Tenemos un DataFrame con imágenes (nuevo método)
+            if df_excel is not None and hasattr(df_excel, 'imagenes') and fila_index < len(df_excel.imagenes):
+                # Usar imágenes ya extraídas del Excel remoto
+                imagen_pil = df_excel.imagenes[fila_index]
+                self.establecer_parte_cargada(imagen_pil)
+                print(f"✅ Imagen cargada desde DataFrame para fila {fila_index + 1}")
+                return True
+                
+            # Caso 2: Tenemos la ruta al archivo remoto (método tradicional)
+            elif ruta_excel_remoto and os.path.exists(ruta_excel_remoto):
+                # Verificar si es un archivo .xlsx (que puede contener imágenes)
+                if ruta_excel_remoto.lower().endswith('.xlsx'):
+                    try:
+                        with zipfile.ZipFile(ruta_excel_remoto, 'r') as archivo_zip:
+                            archivos_media = [f for f in archivo_zip.namelist() if f.startswith("xl/media/")]
+                            archivos_media.sort()
+                            
+                            if not archivos_media:
+                                print("⚠️ No hay imágenes en el archivo")
+                                return False
+                            
+                            if fila_index < len(archivos_media):
+                                nombre_imagen = archivos_media[fila_index]
+                                datos_imagen = archivo_zip.read(nombre_imagen)
+                                imagen = Image.open(io.BytesIO(datos_imagen))
+                                
+                                self.establecer_parte_cargada(imagen)
+                                
+                                print(f"✅ Imagen cargada desde archivo remoto: {nombre_imagen} para fila {fila_index + 1}")
+                                return True
+                            else:
+                                print(f"⚠️ No hay imagen para la fila {fila_index + 1}")
+                                return False
+                    except Exception as e:
+                        print(f"⚠️ Error extrayendo imagen del Excel remoto: {e}")
+                        return False
+                else:
+                    print(f"⚠️ El archivo {ruta_excel_remoto} no es un .xlsx, no se pueden extraer imágenes")
+                    return False
+            else:
+                print("⚠️ No se proporcionó ruta válida ni DataFrame con imágenes")
+                return False
+                
+        except Exception as e:
+            print(f"❌ Error mostrando imagen: {e}")
+            import traceback
+            traceback.print_exc()
+            return False

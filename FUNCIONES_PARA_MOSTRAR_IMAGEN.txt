@@ -1,0 +1,246 @@
+1import zipfile
+import io 
+
+---------------------------------------------------------------
+   def resetear_etiqueta_principal(self):
+        try:
+            # Restaurar texto
+            self.etiqueta_principal.config(text=self.texto_original)
+            
+            # VOLVER A MOSTRAR elementos en sus posiciones originales
+            self.label_icono.place(x=390, y=120, anchor="center")
+            self.entrada_mouse.place(x=390, y=190, width=740, height=60, anchor="center")
+            self.entrada_mouse.config(state="normal")
+            self.entrada_mouse.delete(0, tk.END)
+            self.resultado_mouse.place(x=390, y=230, anchor="center")
+            
+            # RESTAURAR posición de la imagen
+            self.frame_imagen.place(x=20, y=280, width=740, height=480)
+            self.label_imagen.config(image="", text="")
+            
+            # REINICIAR PARPADEO
+            self.iniciar_parpadeo_mouse()
+            
+            self.etiqueta_cargada = False
+            self.imagen_actual = None
+            
+            print("✅ Modo espera restaurado - Todo en su lugar")
+        except Exception as e:
+            print(f"❌ Error: {e}")
+
+
+-----------------------------------------------------------------------------------------------------
+    def crear_ventana_mouse(self, parent):
+        self.root_mouse = tk.Toplevel(parent)
+        self.root_mouse.title("MOUSE SCAN APP")
+        self.root_mouse.geometry("780x570+0+420")
+        self.root_mouse.overrideredirect(True)
+        self.root_mouse.attributes("-topmost", True)
+        self.root_mouse.protocol("WM_DELETE_WINDOW", self.intentar_cerrar_mouse)
+        self.root_mouse.resizable(False, False)
+        self.root_mouse.configure(bg="SystemButtonFace")
+        
+        self.texto_original = "¡ESCANEA EL NÚMERO DE PARTE A TRABAJAR!\nEl borde parpadeante te indica dónde"
+        self.texto_parte_cargada = "✅ Número de Parte Cargado"
+
+        # === TEXTO PRINCIPAL (siempre arriba) ===
+        self.etiqueta_principal = tk.Label(
+            self.root_mouse,
+            text=self.texto_original,
+            font=("Segoe UI", 22, "bold"),
+            fg="#d32f2f",
+            bg="SystemButtonFace",
+            justify="center"
+        )
+        self.etiqueta_principal.place(x=390, y=50, anchor="center")
+
+        # === ICONO (justo debajo del texto) ===
+        self.label_icono = tk.Label(
+            self.root_mouse,
+            text="👇",
+            font=("Segoe UI", 40),
+            bg="SystemButtonFace"
+        )
+        self.label_icono.place(x=390, y=120, anchor="center")
+
+        # === ENTRADA DE TEXTO (debajo del icono) ===
+        self.entrada_mouse = tk.Entry(
+            self.root_mouse, 
+            font=("Consolas", 30),
+            relief="flat",
+            highlightbackground='SystemButtonFace',
+            highlightcolor='SystemButtonFace',
+            highlightthickness=1,
+            bg='white',
+            fg='black'
+        )
+        self.entrada_mouse.place(x=390, y=190, width=740, height=60, anchor="center")
+        self.entrada_mouse.focus()
+        self.entrada_mouse.focus_force()
+        self.entrada_mouse.bind("<Return>", self.procesar_codigo)
+
+        # === RESULTADO (debajo de la entrada) ===
+        self.resultado_mouse = tk.Label(
+            self.root_mouse, 
+            text="", 
+            font=("Segoe UI", 30), 
+            fg="blue",
+            bg="SystemButtonFace"
+        )
+        self.resultado_mouse.place(x=390, y=230, anchor="center")
+
+        # === FRAME PARA LA IMAGEN (ocupa casi toda la ventana) ===
+        self.frame_imagen = tk.Frame(self.root_mouse, bg='white', relief='ridge', bd=2)
+        self.frame_imagen.place(x=20, y=230, width=740, height=480)  # Posición fija
+        
+        self.label_imagen = tk.Label(self.frame_imagen, bg='white', text="")
+        self.label_imagen.pack(expand=True, fill='both')
+        
+        # Variable para guardar la imagen actual
+        self.imagen_actual = None
+
+        # Guardar posiciones originales para restaurar después
+        self.posiciones_originales = {
+            'texto_y': 50,
+            'icono_y': 120,
+            'entrada_y': 190,
+            'resultado_y': 230,
+            'imagen_y': 280
+        }
+
+        threading.Thread(target=self.observar_estado_bloqueo, daemon=True).start()
+        
+        print("✅ Ventana Mouse creada con posiciones fijas")
+
+--------------------------------------------------------------------------------------------------
+
+    def establecer_parte_cargada(self, imagen_pil=None):
+        try:
+            # Cambiar texto
+            self.etiqueta_principal.config(text=self.texto_parte_cargada)
+            
+            # OCULTAR elementos que no necesitamos
+            self.label_icono.place_forget()
+            self.entrada_mouse.place_forget()
+            self.resultado_mouse.place_forget()
+            
+            # DETENER PARPADEO
+            self.detener_parpadeo_mouse()
+            
+            # MOSTRAR IMAGEN
+            if imagen_pil:
+                # Redimensionar para que quepa
+                imagen_pil.thumbnail((760, 540), Image.Resampling.LANCZOS)
+                
+                self.imagen_actual = ImageTk.PhotoImage(imagen_pil)
+                self.label_imagen.config(image=self.imagen_actual, text="")
+                
+                # Asegurar que el frame de imagen sea visible
+                self.frame_imagen.place(x=20, y=80, width=760, height=540)  # Más grande y más arriba
+            
+            self.etiqueta_cargada = True
+            print("✅ Modo imagen activado")
+        except Exception as e:
+            print(f"❌ Error: {e}")
+
+-------------------------------------------------------------------------------------------------------------------
+
+def mostrar_imagen_desde_excel(self, fila_index, ruta_excel):
+    """Muestra la imagen de la fila específica del Excel"""
+    try:
+        with zipfile.ZipFile(ruta_excel, 'r') as archivo_zip:
+            archivos_media = [f for f in archivo_zip.namelist() if f.startswith("xl/media/")]
+            archivos_media.sort()
+            
+            if not archivos_media:
+                print("⚠️ No hay imágenes en el archivo")
+                return
+            
+            if fila_index < len(archivos_media):
+                nombre_imagen = archivos_media[fila_index]
+                datos_imagen = archivo_zip.read(nombre_imagen)
+                imagen = Image.open(io.BytesIO(datos_imagen))
+                
+                # === AQUÍ EL CAMBIO: USAR LA VENTANA MOUSE ===
+                self.establecer_parte_cargada(imagen)
+                
+                print(f"✅ Imagen cargada en ventana Mouse: {nombre_imagen} para fila {fila_index + 1}")
+            else:
+                print(f"⚠️ No hay imagen para la fila {fila_index + 1}")
+                
+    except Exception as e:
+        print(f"❌ Error mostrando imagen: {e}")
+        import traceback
+        traceback.print_exc()
+
+----------------------------------------------------------------------------------------------------------------------
+
+    def procesar_coincidencia(self, index):
+        try:
+            if index < 0 or index >= len(self.df):
+                print(f"❌ Índice inválido: {index}")
+                return None
+                
+            print(f"📊 Procesando fila {index+1} del DataFrame")
+            print(f"📋 DataFrame tiene {len(self.df)} filas")
+            
+            # ===== 1. PROCESAR STD PACK (YA EXISTE) =====
+            std_pack = None
+            try:
+                std_pack_raw = self.df.iloc[index]['STD Pack']
+                if pd.isna(std_pack_raw):
+                    std_pack = None
+                    print(f"⚠️ STD Pack está vacío en fila {index+1}")
+                else:
+                    try:
+                        std_pack = int(std_pack_raw)
+                        print(f"📦 STD Pack encontrado: {std_pack}")
+                    except Exception as e:
+                        std_pack = std_pack_raw
+                        print(f"📦 STD Pack (no numérico): {std_pack}")
+            except Exception as e:
+                print(f"⚠️ Error obteniendo STD Pack: {e}")
+                std_pack = None
+
+            try:
+                if std_pack is not None:
+                    meta_path = recurso_absoluto("meta_value.txt")
+                    with open(meta_path, "w", encoding="utf-8") as f:
+                        f.write(str(std_pack))
+                    print(f"💾 STD Pack guardado: {std_pack}")
+                else:
+                    if os.path.exists("meta_value.txt"):
+                        os.remove("meta_value.txt")
+                        print("📦 STD Pack removido (no disponible)")
+            except Exception as e:
+                print(f"⚠️ Error guardando meta value: {e}")
+
+            # ===== 2. NUEVO: MOSTRAR IMAGEN =====
+            try:
+                # Obtener la ruta del archivo Excel actual
+                ruta_excel = recurso_absoluto('Etiqueta AUDI interna.xls')
+                
+                # Verificar si existe (si no, buscar otras extensiones)
+                if not os.path.exists(ruta_excel):
+                    # Buscar otras posibles extensiones
+                    for ext in ['.xlsx', '.xlsm', '.xlsb']:
+                        ruta_temp = recurso_absoluto(f'Etiqueta AUDI interna{ext}')
+                        if os.path.exists(ruta_temp):
+                            ruta_excel = ruta_temp
+                            break
+                
+                if os.path.exists(ruta_excel):
+                    # Mostrar imagen (index es la posición 0-based, pero las imágenes 
+                    # en el ZIP están en orden 0-based también)
+                    self.mostrar_imagen_desde_excel(index, ruta_excel)
+                else:
+                    print(f"⚠️ No se encontró el archivo Excel para buscar imagen")
+                    
+            except Exception as e:
+                print(f"⚠️ Error al intentar mostrar imagen: {e}")
+
+            return index + 1
+            
+        except Exception as e:
+            print(f"❌ Error procesando coincidencia: {e}")
+            return None

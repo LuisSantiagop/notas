@@ -1,0 +1,61 @@
+        bloqueador.desactivar_bloqueo_teclado()
+        bloqueador.desactivar_bloqueo_mouse()
+
+
+        bloqueador.activar_bloqueo_teclado()
+        bloqueador.activar_bloqueo_mouse()
+
+
+	bloqueador.activar_bloqueo_teclado_especial()
+
+
+self.root.after(500, lambda: bloqueador.desactivar_bloqueo_teclado())
+
+
+
+
+-------------------------------------------------------------------
+
+        btn_buscar = tk.Button(
+            botones_derecha,
+            text="🔍 Buscar",
+	    command=self.mostrar_buscador,
+            bg="#007bff",
+            fg="white",
+            activebackground="#0069d9",
+            font=("Segoe UI", 18, "bold"),
+            padx=15,
+            pady=8,
+            relief="flat",
+            bd=0,
+            cursor="hand2"
+        )
+        btn_buscar.pack(side="left", padx=5)
+
+        # Restablecer
+        btn_restablecer = tk.Button(
+            botones_derecha,
+            text="🔄 Restablecer",
+	    command=self.solicitar_resetear_sesion,
+            bg="#fd7e14",
+            fg="white",
+            activebackground="#e96b00",
+            font=("Segoe UI", 18, "bold"),
+            padx=15,
+            pady=8,
+            relief="flat",
+            bd=0,
+            cursor="hand2"
+        )
+        btn_restablecer.pack(side="left", padx=5)
+
+
+
+---------------------------------------------------------------------
+
+bloqueador.activar_bloqueo_teclado_especial()
+       
+
+----------------------------------------------------------------------
+pyautogui.press('tab', presses=13, interval=0.1)
+pyautogui.press('enter')

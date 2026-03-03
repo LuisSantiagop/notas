@@ -1,0 +1,15 @@
+    root = tk.Tk()
+    root.withdraw()
+
+    ventana = tk.Toplevel(root)
+    ventana.geometry("550x260")
+    ventana.configure(bg=COLORES["fondo_principal"])
+    ventana.resizable(False, False)
+    ventana.overrideredirect(True)
+    ventana.after(300, lambda: centrar_cursor_en_ventana(ventana))
+
+
+
+TITULO: 28
+
+CUERPO: 20
